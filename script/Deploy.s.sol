@@ -66,7 +66,7 @@ contract Deploy is Script, NetworkConfig {
             manager.renounceRole(manager.POOL_CREATOR_ROLE(), deployer);
             manager.renounceRole(manager.DEFAULT_ADMIN_ROLE(), deployer);
         }
-        vm.stopBroadcast();
+        vm.stopBroadcast(); 
 
         console.log("chain id            ", block.chainid);
         console.log("PoolManager         ", address(manager));
@@ -77,7 +77,7 @@ contract Deploy is Script, NetworkConfig {
         console.log("vrf subscription    ", subId);
         if (fundLink == 0) {
             console.log(
-                "the subscription isn't funded by this script: add LINK at vrf.chain.link before the first draw"
+                "no LINK added: fund the subscription (not the PoolManager) at vrf.chain.link before the first draw"
             );
         }
     }
