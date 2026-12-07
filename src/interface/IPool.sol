@@ -19,6 +19,13 @@ interface IPool {
         uint256 closeTime;
     }
 
+    /// a prize of at least minPrize (in the pot currency) can be claimed for `window` seconds after the draw. after that
+    /// it can be forfeited if its holder isn't compliant
+    struct ClaimWindow {
+        uint256 minPrize;
+        uint64 window;
+    }
+
     /// one winner: the ticket, the prize position it won (0 = first) and its prize. `holder` is who was paid once
     /// the prize is claimed, the ticket's current holder before that
     struct WinnerInfo {
@@ -26,7 +33,10 @@ interface IPool {
         uint256 position;
         address holder;
         uint256 prize;
+        /// paid, or forfeited
         bool claimed;
+        /// taken away from a holder that wasn't compliant, or given up by its holder, and rolled over
+        bool forfeited;
     }
 
     event WinnersRequestRetried(uint256 indexed oldRequestId, uint256 indexed newRequestId);
@@ -54,12 +64,24 @@ interface IPool {
     error TICKET_TAKEN(uint256 ticketId);
     error ALREADY_ROLLED_OVER();
     error NOTHING_TO_ROLL_OVER();
+    error NOT_COMPLIANT(address wallet);
+    error HOLDER_COMPLIANT(address holder);
+    error CLAIM_WINDOW_OPEN(uint256 deadline);
+    error NO_CLAIM_WINDOWS();
+    error CLAIM_WINDOWS_FIXED();
 
     event WinnersRequested(uint256 indexed requestId);
     event WinnersPicked(uint256[] winners);
     event PotSnapshotTaken(uint256 pot);
     event PrizeClaimed(uint256 indexed index, uint256 indexed ticketId, address indexed to, uint256 amount);
     event PrizeTransferFailed(uint256 indexed index, uint256 indexed ticketId, address indexed to, uint256 amount);
+    /// distribute() skipped a holder that isn't compliant (yet)
+    event PrizeAwaitingCompliance(uint256 indexed index, uint256 indexed ticketId, address indexed to, uint256 amount);
+    event PrizeForfeited(uint256 indexed index, uint256 indexed ticketId, address indexed holder, uint256 amount);
+    /// the holder gave the prize up themselves, it's rolled over like a forfeited one
+    event PrizeRenounced(uint256 indexed index, uint256 indexed ticketId, address indexed holder, uint256 amount);
+    event ComplianceSet(address indexed compliance);
+    event ClaimWindowsSet(ClaimWindow[] tiers);
 
     // ---- setup, called once by PoolManager right after cloning ----
     function initialize(
@@ -77,13 +99,22 @@ interface IPool {
     /// @notice starts the draw after close, how the randomness arrives is up to the implementation
     function requestWinners() external returns (uint256 requestId);
     function rescueFunds(address token, address to, uint256 amount) external;
-    /// @notice sends the share of the positions nobody won to `to` (the next pool), once
+    /// @notice sends the share of the positions nobody won (once) and prizes forfeited since the last call to `to`
     function rollover(address to) external returns (uint256 amount);
+    /// @notice takes an unclaimed prize away from a holder that isn't compliant once its claim deadline passed, it's
+    ///         rolled over with the rest
+    function forfeit(uint256 index) external returns (uint256 amount);
+    /// @notice the claim windows by prize size, set once before any ticket exists
+    function setClaimWindows(ClaimWindow[] calldata tiers) external;
+    /// @notice prizes are only paid to wallets it approves, address(0) = anyone
+    function setCompliance(address compliance) external;
 
     // ---- anyone ----
     function pickWinners() external returns (uint256[] memory);
     function claim(uint256 index) external returns (uint256 amount);
     function distribute(uint256 maxWinners) external returns (uint256 paid);
+    /// @notice the ticket holder gives up winner `index`'s prize for good, it can be rolled over right away
+    function renounce(uint256 index) external returns (uint256 amount);
 
     // ---- views ----
     function getConfig() external view returns (PoolConfig memory);
@@ -93,6 +124,24 @@ interface IPool {
     function ticketsOf(address owner) external view returns (uint256[] memory);
     function getWinners() external view returns (uint256[] memory);
     function winnerAt(uint256 index) external view returns (address);
+    function winnerCount() external view returns (uint256);
+    /// @notice winner `index`'s prize, from the pot snapshot once it's taken
+    function prizeOf(uint256 index) external view returns (uint256);
+    /// @notice paid or forfeited
+    function prizeClaimed(uint256 index) external view returns (bool);
+    /// @notice when the winners were picked (0 before)
+    function drawnAt() external view returns (uint256);
+    /// @notice `wallet` may receive prizes of this pool
+    function isCompliant(address wallet) external view returns (bool);
+    function compliance() external view returns (address);
+    function claimWindows() external view returns (ClaimWindow[] memory);
+    /// @notice how long a prize of `prize` can be claimed after the draw
+    function claimWindowOf(uint256 prize) external view returns (uint64);
+    /// @notice until when winner `index` is sure to keep their prize. before the first payout the prize, and with it
+    ///         the window, follows the pot's balance
+    function claimDeadline(uint256 index) external view returns (uint256);
+    /// @notice forfeit(index) would succeed now
+    function forfeitable(uint256 index) external view returns (bool);
     function allClaimed() external view returns (bool);
     /// @notice the prize pot: the pool's balance of the pot currency until the snapshot is taken (first payout or
     ///         rollover), the snapshot from then on. payouts and later top ups don't change it anymore
@@ -105,7 +154,7 @@ interface IPool {
     function prizes() external view returns (uint256[] memory);
     /// @notice the draw is done (winners picked, possibly none)
     function drawn() external view returns (bool);
-    /// @notice what rollover() would move, 0 before the draw or once rolled over
+    /// @notice what rollover() would move now: the unwon share until it's rolled over, plus forfeited prizes
     function rolloverAmount() external view returns (uint256);
     /// @notice tickets that were bought (airdropped ones aren't counted)
     function ticketsSold() external view returns (uint256);

@@ -12,6 +12,8 @@ import {Initializable} from "@openzeppelin/contracts/proxy/utils/Initializable.s
 import {IVRFCoordinatorV2Plus} from "@chainlink/contracts/src/v0.8/vrf/dev/interfaces/IVRFCoordinatorV2Plus.sol";
 import {VRFV2PlusClient} from "@chainlink/contracts/src/v0.8/vrf/dev/libraries/VRFV2PlusClient.sol";
 import {IPool} from "./interface/IPool.sol";
+import {ICompliance} from "./interface/ICompliance.sol";
+import {ClaimWindows} from "./libraries/ClaimWindows.sol";
 
 /// @notice one lottery: nft tickets, a pot, one chainlink vrf draw. every prize position has its own difficulty, the
 ///         chance that nobody wins it. winners are paid their share of the pot, the share of the positions nobody
@@ -72,7 +74,21 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
     mapping(uint256 => address) public prizePaidTo;
     uint256 public claimedCount;
     uint256 public distributeCursor;
+    /// the share of the positions nobody won was rolled over
     bool public rolledOver;
+
+    // ---- compliance ----
+
+    /// who may receive prizes, address(0) = anyone
+    address public compliance;
+    /// when the winners were picked, claim deadlines count from it
+    uint256 public drawnAt;
+    /// prizes taken away because their holder isn't compliant (see forfeit)
+    mapping(uint256 => bool) public prizeForfeited;
+    /// forfeited prize money that wasn't rolled over yet
+    uint256 public forfeitedPending;
+    /// claim windows by prize size, fixed before the first ticket
+    ClaimWindow[] private _claimWindows;
 
     /// @dev the implementation is locked, only clones get initialized
     constructor(address _vrfCoordinator, bytes32 _vrfKeyHash, uint256 _vrfSubscriptionId)
@@ -180,6 +196,7 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
 
         if (totalSupply() == 0) {
             drawn = true;
+            drawnAt = block.timestamp;
             emit WinnersPicked(winners);
             return 0;
         }
@@ -225,6 +242,7 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
         require(randomnessFulfilled, RANDOMNESS_PENDING());
         require(!drawn, WINNERS_ALREADY_PICKED());
         drawn = true;
+        drawnAt = block.timestamp;
 
         // tickets are never burned, so the enumerable list keeps its order: index i is the i-th ticket minted
         uint256 total = totalSupply();
@@ -287,12 +305,13 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
 
     // ---- payout ----
 
-    /// @notice pays winner `index` (into getWinners()) to the current holder of that ticket
+    /// @notice pays winner `index` (into getWinners()) to the current holder of that ticket, who has to be compliant
     function claim(uint256 index) external nonReentrant returns (uint256 amount) {
         require(winners.length > 0, WINNERS_NOT_PICKED());
         uint256 ticketId = winners[index];
         require(ownerOf(ticketId) == msg.sender, NOT_TICKET_OWNER());
         require(!prizeClaimed[index], ALREADY_CLAIMED(index));
+        require(isCompliant(msg.sender), NOT_COMPLIANT(msg.sender));
 
         _takePotSnapshot();
         amount = _prizeOf(index);
@@ -309,8 +328,8 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
         }
     }
 
-    /// @notice pushes up to maxWinners unclaimed prizes to the ticket holders. a failed transfer is skipped, that
-    ///         winner can still claim()
+    /// @notice pushes up to maxWinners unclaimed prizes to the ticket holders. a failed transfer or a holder that
+    ///         isn't compliant yet is skipped, that winner can still claim()
     function distribute(uint256 maxWinners) external nonReentrant returns (uint256 paid) {
         uint256 total = winners.length;
         require(total > 0, WINNERS_NOT_PICKED());
@@ -327,6 +346,10 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
             uint256 ticketId = winners[i];
             address to = ownerOf(ticketId);
             uint256 amount = _prizeOf(i);
+            if (!isCompliant(to)) {
+                emit PrizeAwaitingCompliance(i, ticketId, to, amount);
+                continue;
+            }
             prizeClaimed[i] = true;
             claimedCount += 1;
 
@@ -343,15 +366,56 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
         distributeCursor = i;
     }
 
-    /// @notice sends the share of the positions nobody won to `to`, once. the owner (PoolManager) only passes pools
-    ///         it created, so this money can't go anywhere but into another pool's pot
+    /// @notice takes winner `index`'s unclaimed prize away once its claim deadline passed and its holder still isn't
+    ///         compliant (declined, never checked or expired, all the same). a compliant holder never loses a prize.
+    ///         the money is rolled over with the next rollover()
+    function forfeit(uint256 index) external onlyOwner nonReentrant returns (uint256 amount) {
+        require(winners.length > 0, WINNERS_NOT_PICKED());
+        uint256 ticketId = winners[index];
+        require(!prizeClaimed[index], ALREADY_CLAIMED(index));
+        uint256 deadline = claimDeadline(index);
+        require(block.timestamp >= deadline, CLAIM_WINDOW_OPEN(deadline));
+        address holder = ownerOf(ticketId);
+        require(!isCompliant(holder), HOLDER_COMPLIANT(holder));
+        amount = _forfeit(index);
+        emit PrizeForfeited(index, ticketId, holder, amount);
+    }
+
+    /// @notice the holder of winning ticket `index` gives up its prize, e.g. because they won't do kyc. it can't be
+    ///         undone: the prize is treated like a forfeited one and can be rolled over right away, without waiting
+    ///         for the claim deadline
+    function renounce(uint256 index) external nonReentrant returns (uint256 amount) {
+        require(winners.length > 0, WINNERS_NOT_PICKED());
+        uint256 ticketId = winners[index];
+        require(ownerOf(ticketId) == msg.sender, NOT_TICKET_OWNER());
+        require(!prizeClaimed[index], ALREADY_CLAIMED(index));
+        amount = _forfeit(index);
+        emit PrizeRenounced(index, ticketId, msg.sender, amount);
+    }
+
+    /// @dev settles winner `index` without paying it, the prize waits for the next rollover
+    function _forfeit(uint256 index) internal returns (uint256 amount) {
+        _takePotSnapshot();
+        amount = _prizeOf(index);
+        prizeClaimed[index] = true;
+        prizeForfeited[index] = true;
+        claimedCount += 1;
+        forfeitedPending += amount;
+    }
+
+    /// @notice sends the share of the positions nobody won (once) and the prizes forfeited since the last rollover to
+    ///         `to`. the owner (PoolManager) only passes pools it created, so this money can't go anywhere but into
+    ///         another pool's pot
     function rollover(address to) external onlyOwner nonReentrant returns (uint256 amount) {
         require(drawn, WINNERS_NOT_PICKED());
-        require(!rolledOver, ALREADY_ROLLED_OVER());
         _takePotSnapshot();
-        amount = _unwonAmount();
-        require(amount > 0, NOTHING_TO_ROLL_OVER());
+        amount = (rolledOver ? 0 : _unwonAmount()) + forfeitedPending;
+        if (amount == 0) {
+            if (rolledOver) revert ALREADY_ROLLED_OVER();
+            revert NOTHING_TO_ROLL_OVER();
+        }
         rolledOver = true;
+        forfeitedPending = 0;
         emit RolledOver(to, amount);
 
         if (winfall.currency == address(0)) {
@@ -363,10 +427,56 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
     }
 
     function rolloverAmount() external view returns (uint256) {
-        if (!drawn || rolledOver) {
+        if (!drawn) {
             return 0;
         }
-        return _pot() * (BPS - wonShares) / BPS;
+        return (rolledOver ? 0 : _pot() * (BPS - wonShares) / BPS) + forfeitedPending;
+    }
+
+    /// @notice `wallet` may receive prizes
+    function isCompliant(address wallet) public view returns (bool) {
+        return compliance == address(0) || ICompliance(compliance).isCompliant(wallet);
+    }
+
+    /// @notice prizes are only paid to wallets `compliance` approves, address(0) to pay anyone
+    function setCompliance(address compliance_) external onlyOwner {
+        compliance = compliance_;
+        emit ComplianceSet(compliance_);
+    }
+
+    /// @notice the claim windows by prize size. set once, before any ticket exists, so they can't change for
+    ///         anyone who bought in
+    function setClaimWindows(ClaimWindow[] calldata tiers) external onlyOwner {
+        require(_claimWindows.length == 0 && totalSupply() == 0, CLAIM_WINDOWS_FIXED());
+        ClaimWindows.validate(tiers);
+        for (uint256 i = 0; i < tiers.length; i++) {
+            _claimWindows.push(tiers[i]);
+        }
+        emit ClaimWindowsSet(tiers);
+    }
+
+    function claimWindows() external view returns (ClaimWindow[] memory) {
+        return _claimWindows;
+    }
+
+    function claimWindowOf(uint256 prize) public view returns (uint64) {
+        require(_claimWindows.length > 0, NO_CLAIM_WINDOWS());
+        return ClaimWindows.windowOf(_claimWindows, prize);
+    }
+
+    function claimDeadline(uint256 index) public view returns (uint256) {
+        require(drawn, WINNERS_NOT_PICKED());
+        return drawnAt + claimWindowOf(_pot() * winfall.winnerShares[winnerPositions[index]] / BPS);
+    }
+
+    function forfeitable(uint256 index) external view returns (bool) {
+        if (compliance == address(0) || !drawn || index >= winners.length || prizeClaimed[index]) {
+            return false;
+        }
+        if (_claimWindows.length == 0 || block.timestamp < claimDeadline(index)) {
+            return false;
+        }
+        return !isCompliant(ownerOf(winners[index]));
     }
 
     function pot() external view returns (uint256) {
@@ -409,7 +519,7 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
         }
     }
 
-    /// @notice the draw is done and every winner (if any) was paid
+    /// @notice the draw is done and every winner (if any) was paid or forfeited
     function allClaimed() public view returns (bool) {
         return drawn && claimedCount == winners.length;
     }
@@ -441,7 +551,8 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
                 position: position,
                 holder: winnerAt(k),
                 prize: potSize * winfall.winnerShares[position] / BPS,
-                claimed: prizeClaimed[k]
+                claimed: prizeClaimed[k],
+                forfeited: prizeForfeited[k]
             });
         }
     }
@@ -454,7 +565,17 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
         }
     }
 
-    /// @notice who was paid winner `index`'s prize, or the ticket's current holder while it's unclaimed
+    /// @notice what winner `index` wins: from the pot snapshot once it's taken, the current pot before that
+    function prizeOf(uint256 index) external view returns (uint256) {
+        return _pot() * winfall.winnerShares[winnerPositions[index]] / BPS;
+    }
+
+    function winnerCount() external view returns (uint256) {
+        return winners.length;
+    }
+
+    /// @notice who was paid winner `index`'s prize (address(0) if it was forfeited), or the ticket's current holder
+    ///         while it's unclaimed
     function winnerAt(uint256 index) public view returns (address) {
         return prizeClaimed[index] ? prizePaidTo[index] : ownerOf(winners[index]);
     }

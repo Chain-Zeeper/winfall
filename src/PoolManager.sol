@@ -9,6 +9,7 @@ import {ISwapper} from "./interface/ISwapper.sol";
 import {IVRFCoordinatorV2Plus} from "@chainlink/contracts/src/v0.8/vrf/dev/interfaces/IVRFCoordinatorV2Plus.sol";
 import {Winfall, IPoolManager} from "./interface/IPoolManager.sol";
 import {IPool} from "./interface/IPool.sol";
+import {ClaimWindows} from "./libraries/ClaimWindows.sol";
 import {Pool} from "./Pool.sol";
 
 error INVALID_ROLLOVER_TARGET();
@@ -73,6 +74,15 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
     /// unclaimed referral earnings per referrer per token (address(0) = native)
     mapping(address => mapping(address => uint256)) public referralEarnings;
 
+    // ---- compliance ----
+
+    /// new pools pay prizes only to wallets it approves, address(0) = anyone
+    address public compliance;
+    /// claim window of a pot currency without its own tiers
+    uint64 public defaultClaimWindow = 30 days;
+    /// claim windows per pot currency, by prize size. copied into every new pool, which enforces them itself
+    mapping(address => IPool.ClaimWindow[]) private _currencyClaimWindows;
+
     event PoolImplementationSet(address indexed implementation);
     event PoolCreated(address indexed pool, string name, uint256 closeTime);
     event PotRolledOver(address indexed fromPool, address indexed toPool, uint256 amount);
@@ -93,6 +103,10 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
     event SwapperSet(address indexed swapper);
     event PaidWithSwap(address indexed pool, address indexed buyer, address indexed tokenIn, uint256 amountIn);
     event SwapRouteSet(address indexed pool, bytes route);
+    event ComplianceSet(address indexed compliance);
+    event ClaimWindowsSet(address indexed currency, IPool.ClaimWindow[] tiers);
+    event DefaultClaimWindowSet(uint64 window);
+    event PrizeForfeited(address indexed pool, uint256 indexed index, uint256 amount);
 
     constructor(
         address admin,
@@ -186,6 +200,7 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
         _winfalls[pool] = w;
         _winfalls[pool].pool = pool;
         allPools.push(pool);
+        _setPoolClaimRules(pool, w.currency);
         if (route.length > 0) {
             _setSwapRoute(pool, route);
         }
@@ -213,7 +228,8 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
         return _pool(pool).requestWinners();
     }
 
-    /// @notice moves the share of the prize positions nobody won in `fromPool` straight into `toPool`'s pot.
+    /// @notice moves the share of the prize positions nobody won in `fromPool`, and its forfeited and renounced prizes,
+    ///         straight into `toPool`'s pot. it can be called again for prizes forfeited or renounced later.
     ///         the money can only go into another pool of this manager with the same pot currency that hasn't been
     ///         drawn yet, never to a wallet
     function rollover(address fromPool, address toPool) external onlyRole(POOL_CREATOR_ROLE) returns (uint256 amount) {
@@ -311,6 +327,67 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
             }
         }
         p.rescueFunds(token, to, amount);
+    }
+
+    // ---- compliance ----
+
+    /// @notice pools created from now on pay prizes only to wallets `compliance_` approves (address(0) = anyone)
+    function setCompliance(address compliance_) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        compliance = compliance_;
+        emit ComplianceSet(compliance_);
+    }
+
+    /// @notice changes who an existing pool pays prizes to, e.g. to move it to a new kyc provider
+    function setPoolCompliance(address pool, address compliance_) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        _pool(pool).setCompliance(compliance_);
+    }
+
+    /// @notice claim windows for pots in `currency`, by prize size: tiers sorted by minPrize, the first one from 0.
+    ///         a prize gets the window of the last tier it reaches. empty = defaultClaimWindow for every prize.
+    ///         only pools created afterwards use them
+    function setClaimWindows(address currency, IPool.ClaimWindow[] calldata tiers)
+        external
+        onlyRole(DEFAULT_ADMIN_ROLE)
+    {
+        if (tiers.length > 0) {
+            ClaimWindows.validate(tiers);
+        }
+        delete _currencyClaimWindows[currency];
+        for (uint256 i = 0; i < tiers.length; i++) {
+            _currencyClaimWindows[currency].push(tiers[i]);
+        }
+        emit ClaimWindowsSet(currency, tiers);
+    }
+
+    function setDefaultClaimWindow(uint64 window) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        ClaimWindows.checkWindow(window);
+        defaultClaimWindow = window;
+        emit DefaultClaimWindowSet(window);
+    }
+
+    /// @dev gives a new pool its claim windows and compliance, before any ticket exists
+    function _setPoolClaimRules(address pool, address currency) internal {
+        IPool.ClaimWindow[] memory tiers = _currencyClaimWindows[currency];
+        if (tiers.length == 0) {
+            tiers = new IPool.ClaimWindow[](1);
+            tiers[0] = IPool.ClaimWindow({minPrize: 0, window: defaultClaimWindow});
+        }
+        IPool(pool).setClaimWindows(tiers);
+        if (compliance != address(0)) {
+            IPool(pool).setCompliance(compliance);
+        }
+    }
+
+    function claimWindows(address currency) external view returns (IPool.ClaimWindow[] memory) {
+        return _currencyClaimWindows[currency];
+    }
+
+    /// @notice takes winner `index`'s prize away once its claim deadline passed and its holder isn't compliant. the
+    ///         pool checks both (see IPool.forfeitable). the money can then only leave through rollover() into
+    ///         another pool
+    function forfeit(address pool, uint256 index) external onlyRole(POOL_CREATOR_ROLE) returns (uint256 amount) {
+        amount = _pool(pool).forfeit(index);
+        emit PrizeForfeited(pool, index, amount);
     }
 
     // ---- tickets ----
