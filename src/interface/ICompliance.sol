@@ -4,7 +4,7 @@ pragma solidity ^0.8.36;
 /// @notice who may receive prizes. pools ask it before paying a winner
 interface ICompliance {
     enum Status {
-        /// never checked, or the last result was revoked or expired
+        /// never checked, or the last result was revoked
         None,
         Approved,
         /// the kyc check failed. the wallet can't collect prizes, but like an unchecked one it keeps its claim window:
@@ -12,8 +12,8 @@ interface ICompliance {
         Declined
     }
 
-    /// @notice `wallet` passed kyc and that result hasn't expired or been revoked
+    /// @notice `wallet` passed kyc and that result hasn't been revoked. it doesn't expire
     function isCompliant(address wallet) external view returns (bool);
-    /// @notice `wallet`'s current kyc result and when it was attested (0 for None)
+    /// @notice `wallet`'s current kyc result and when it was set (0 for None)
     function statusOf(address wallet) external view returns (Status status, uint64 since);
 }

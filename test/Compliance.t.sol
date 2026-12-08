@@ -36,7 +36,7 @@ contract ComplianceTest is Test {
 
     function _kyc(address wallet, ICompliance.Status status) internal {
         vm.prank(kycBackend);
-        kyc.setStatus(wallet, status, 0);
+        kyc.setStatus(wallet, status);
     }
 
     function _approve(address wallet) internal {
@@ -102,27 +102,22 @@ contract ComplianceTest is Test {
         assertEq(since, 0);
     }
 
-    function test_expiredApprovalDoesntCount() public {
-        vm.prank(kycBackend);
-        kyc.setStatus(alice, ICompliance.Status.Approved, uint64(block.timestamp + 30 days));
+    function test_approvalNeverExpires() public {
+        _approve(alice);
+        vm.warp(block.timestamp + 10 * 365 days);
         assertTrue(kyc.isCompliant(alice));
-        vm.warp(block.timestamp + 30 days);
-        assertFalse(kyc.isCompliant(alice));
-        assertEq(uint8(_status(alice)), uint8(ICompliance.Status.None));
-        assertEq(uint8(kyc.recordOf(alice).status), uint8(ICompliance.Status.Approved)); // still stored
     }
 
-    function test_expiryHasToBeInTheFuture() public {
-        vm.prank(kycBackend);
-        vm.expectRevert(abi.encodeWithSelector(Compliance.INVALID_EXPIRY.selector, uint64(block.timestamp)));
-        kyc.setStatus(alice, ICompliance.Status.Approved, uint64(block.timestamp));
+    function test_zeroAdminRejected() public {
+        vm.expectRevert(Compliance.ZERO_ADMIN.selector);
+        new Compliance(address(0));
     }
 
     function test_batch() public {
         address[] memory wallets = new address[](2);
         (wallets[0], wallets[1]) = (alice, bob);
         vm.prank(kycBackend);
-        kyc.setStatuses(wallets, ICompliance.Status.Approved, 0);
+        kyc.setStatuses(wallets, ICompliance.Status.Approved);
         assertTrue(kyc.isCompliant(alice));
         assertTrue(kyc.isCompliant(bob));
     }
@@ -133,13 +128,13 @@ contract ComplianceTest is Test {
         vm.expectRevert(
             abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, address(0xBAD), role)
         );
-        kyc.setStatus(alice, ICompliance.Status.Approved, 0);
+        kyc.setStatus(alice, ICompliance.Status.Approved);
 
         // the admin can take the role away
         kyc.revokeRole(role, kycBackend);
         vm.prank(kycBackend);
         vm.expectRevert();
-        kyc.setStatus(alice, ICompliance.Status.Approved, 0);
+        kyc.setStatus(alice, ICompliance.Status.Approved);
     }
 
     // ---- claiming ----

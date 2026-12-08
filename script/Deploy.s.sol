@@ -66,7 +66,7 @@ contract Deploy is Script, NetworkConfig {
             manager.renounceRole(manager.POOL_CREATOR_ROLE(), deployer);
             manager.renounceRole(manager.DEFAULT_ADMIN_ROLE(), deployer);
         }
-        vm.stopBroadcast(); 
+        vm.stopBroadcast();
 
         console.log("chain id            ", block.chainid);
         console.log("PoolManager         ", address(manager));

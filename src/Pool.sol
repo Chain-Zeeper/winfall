@@ -367,7 +367,7 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
     }
 
     /// @notice takes winner `index`'s unclaimed prize away once its claim deadline passed and its holder still isn't
-    ///         compliant (declined, never checked or expired, all the same). a compliant holder never loses a prize.
+    ///         compliant (declined or never checked, both the same). a compliant holder never loses a prize.
     ///         the money is rolled over with the next rollover()
     function forfeit(uint256 index) external onlyOwner nonReentrant returns (uint256 amount) {
         require(winners.length > 0, WINNERS_NOT_PICKED());
