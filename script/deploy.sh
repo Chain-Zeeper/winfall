@@ -2,7 +2,8 @@
 # Full deployment in one go:
 #   1. creates a chainlink vrf subscription owned by the deployer
 #   2. reads its real id from the broadcast transaction
-#   3. deploys Pool (implementation), PancakeV3Swapper and PoolManager and hands the subscription to the manager
+#   3. deploys Pool (implementation), PancakeV3Swapper, ChainlinkPriceOracle, Compliance (kyc, on by
+#      default) and PoolManager and hands the subscription to the manager
 #
 # usage:   script/deploy.sh [network] [account]
 # example: script/deploy.sh bsc_testnet lottery
@@ -10,7 +11,7 @@
 #   network  an rpc alias from foundry.toml (bsc_testnet, bsc) or an rpc url. default: bsc_testnet
 #   account  a keystore name from `cast wallet import`. default: lottery
 #
-# optional env, same as script/Deploy.s.sol: ADMIN, FEE_TREASURY, VRF_FUND_LINK
+# optional env, same as script/Deploy.s.sol: ADMIN, FEE_TREASURY, KYC_BACKEND, VRF_FUND_LINK, VRF_MIN_LINK
 # SIGNER_ARGS replaces "--account <account>", e.g. SIGNER_ARGS="--ledger" or, for a local fork only,
 # SIGNER_ARGS="--private-key 0x..."
 set -euo pipefail

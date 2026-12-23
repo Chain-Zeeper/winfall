@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.36;
 
+import {FeedConfig} from "../src/interface/IPriceOracle.sol";
 import {Test} from "forge-std/Test.sol";
 import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
 import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol";
@@ -58,7 +59,7 @@ contract ComplianceTest is Test {
 
     /// alice and bob hold one ticket each, both win, the pot is 10 ether (prizes 7 and 3)
     function _drawnPool() internal returns (address p) {
-        p = mgr.createPool("W", _w());
+        p = mgr.createPool("W", _w(), new FeedConfig[](0));
         vm.startPrank(address(mgr));
         IPool(p).safeMint(alice, 1);
         IPool(p).safeMint(bob, 2);
@@ -206,7 +207,7 @@ contract ComplianceTest is Test {
         assertEq(IPool(p).rolloverAmount(), 3 ether);
 
         // the forfeited prize can only move into another pool
-        address next = mgr.createPool("N", _w());
+        address next = mgr.createPool("N", _w(), new FeedConfig[](0));
         assertEq(mgr.rollover(p, next), 3 ether);
         assertEq(next.balance, 3 ether);
 
@@ -220,6 +221,7 @@ contract ComplianceTest is Test {
         // the big prize later, rolled over by a second rollover
         vm.warp(drawnAt + 30 days);
         assertEq(mgr.forfeit(p, big), 7 ether);
+        next = mgr.createPool("N2", _w(), new FeedConfig[](0)); // the first one closed by now
         assertEq(mgr.rollover(p, next), 7 ether);
         assertTrue(IPool(p).allClaimed());
         assertEq(p.balance, 0);
@@ -270,7 +272,7 @@ contract ComplianceTest is Test {
     }
 
     function test_rulesAreFixedWhenThePoolIsCreated() public {
-        address p = mgr.createPool("W", _w());
+        address p = mgr.createPool("W", _w(), new FeedConfig[](0));
         mgr.setClaimWindows(address(0), _tiers());
         assertEq(IPool(p).claimWindowOf(100 ether), 30 days); // the default when it was created
     }
@@ -399,7 +401,7 @@ contract ComplianceTest is Test {
         address p = _drawnPool();
         uint256 i = _indexOf(p, alice);
         uint256 prize = IPool(p).prizeOf(i);
-        address next = mgr.createPool("N", _w());
+        address next = mgr.createPool("N", _w(), new FeedConfig[](0));
 
         vm.prank(alice); // never did kyc, and doesn't want to
         assertEq(IPool(p).renounce(i), prize);
@@ -444,12 +446,12 @@ contract ComplianceTest is Test {
         address p = _drawnPool();
         uint256 big = IPool(p).prizeOf(0) == 7 ether ? 0 : 1;
         uint256 small = 1 - big;
-        address next = mgr.createPool("N", _w());
 
         vm.prank(IPool(p).winnerAt(big));
         IPool(p).renounce(big);
         vm.warp(IPool(p).drawnAt() + 7 days);
         mgr.forfeit(p, small);
+        address next = mgr.createPool("N", _w(), new FeedConfig[](0));
         assertEq(mgr.rollover(p, next), 10 ether);
         assertTrue(IPool(p).allClaimed());
     }
@@ -470,7 +472,7 @@ contract ComplianceTest is Test {
     }
 
     function test_claimWindowsCantChangeAfterCreation() public {
-        address p = mgr.createPool("W", _w());
+        address p = mgr.createPool("W", _w(), new FeedConfig[](0));
         IPool.ClaimWindow[] memory shorter = new IPool.ClaimWindow[](1);
         shorter[0] = IPool.ClaimWindow({minPrize: 0, window: 1 days});
         vm.prank(address(mgr));
@@ -501,5 +503,33 @@ contract ComplianceTest is Test {
     function _shares() internal pure returns (uint256[] memory s) {
         s = new uint256[](2);
         (s[0], s[1]) = (7_000, 3_000);
+    }
+
+    /// distribute() goes past winners without kyc, distributeTo() pays them once they're approved
+    function test_distributeToPaysWinnersApprovedLater() public {
+        address p = _drawnPool();
+        vm.prank(address(0xBAD)); // anyone, right after the draw
+        assertEq(IPool(p).distribute(10), 0);
+        _approve(alice);
+        assertEq(IPool(p).distribute(10), 0); // it doesn't come back to them
+
+        uint256[] memory indexes = new uint256[](3);
+        (indexes[0], indexes[1], indexes[2]) = (0, 1, _indexOf(p, alice)); // bob isn't approved, alice is in twice
+        uint256 prize = IPool(p).prizeOf(_indexOf(p, alice));
+        assertEq(IPool(p).distributeTo(indexes), 1);
+        assertEq(alice.balance, prize);
+        assertEq(bob.balance, 0);
+
+        _approve(bob);
+        assertEq(IPool(p).distributeTo(indexes), 1);
+        assertEq(alice.balance + bob.balance, 10 ether);
+        assertTrue(IPool(p).allClaimed());
+        assertEq(IPool(p).distributeTo(indexes), 0);
+    }
+
+    function test_distributeToNeedsTheDraw() public {
+        address p = mgr.createPool("W", _w(), new FeedConfig[](0));
+        vm.expectRevert(IPool.WINNERS_NOT_PICKED.selector);
+        IPool(p).distributeTo(new uint256[](1));
     }
 }

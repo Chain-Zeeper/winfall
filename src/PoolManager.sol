@@ -4,15 +4,18 @@ import {AccessControl} from "@openzeppelin/contracts/access/AccessControl.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {EnumerableSet} from "@openzeppelin/contracts/utils/structs/EnumerableSet.sol";
 import {Clones} from "@openzeppelin/contracts/proxy/Clones.sol";
 import {ISwapper} from "./interface/ISwapper.sol";
+import {IPriceOracle, FeedConfig} from "./interface/IPriceOracle.sol";
 import {IVRFCoordinatorV2Plus} from "@chainlink/contracts/src/v0.8/vrf/dev/interfaces/IVRFCoordinatorV2Plus.sol";
-import {Winfall, IPoolManager} from "./interface/IPoolManager.sol";
-import {IPool} from "./interface/IPool.sol";
+import {Winfall, Payment, IPoolManager} from "./interface/IPoolManager.sol";
+import {IPool, IPoolOwner} from "./interface/IPool.sol";
 import {ClaimWindows} from "./libraries/ClaimWindows.sol";
 import {Pool} from "./Pool.sol";
 
 error INVALID_ROLLOVER_TARGET();
+error ROLLOVER_TARGET_CLOSES_TOO_SOON(uint256 closeTime, uint256 earliestCloseTime);
 error LENGTH_MISMATCH();
 error AIRDROP_LIMIT(uint256 left, uint256 requested);
 error ONLY_SEED_WITHDRAWABLE(uint256 seeded, uint256 requested);
@@ -20,6 +23,7 @@ error POT_LOCKED();
 error WINFALL_STILL_OPEN();
 error UNKNOWN_POOL(address pool);
 error VRF_CONFIG_MISMATCH();
+error VRF_BALANCE_TOO_LOW(uint256 balance, uint256 min);
 error INVALID_FEES();
 error INVALID_TICKET_PRICE();
 error ZERO_ADDRESS();
@@ -28,7 +32,9 @@ error ZERO_TICKETS();
 error WRONG_PAYMENT(uint256 expected, uint256 sent);
 error NATIVE_SWAP_UNSUPPORTED();
 error SWAPPER_NOT_SET();
-error NO_SWAP_NEEDED();
+error PRICE_ORACLE_NOT_SET();
+error ZERO_POT_AMOUNT();
+error UNEXPECTED_FEED(address token);
 error USE_BUY_TICKETS();
 error USE_BUY_TICKETS_WITH();
 error MAX_AMOUNT_IN_EXCEEDED(uint256 maxAmountIn, uint256 needed);
@@ -37,20 +43,34 @@ error EXPIRED();
 error NOTHING_TO_CLAIM();
 
 /// @notice deploys every winfall as a cheap EIP-1167 clone of one Pool implementation and owns all of them.
-/// @dev this contract must own the chainlink vrf subscription, it adds each new pool as a consumer.
+/// @dev this contract must own the chainlink vrf subscription, it adds each pool as a consumer when it's drawn.
 ///      roles: DEFAULT_ADMIN_ROLE grants/revokes roles and does the sensitive actions (implementation, rescue),
 ///      POOL_CREATOR_ROLE creates and runs pools, any number of accounts can hold it
-contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
+contract PoolManager is IPoolManager, IPoolOwner, AccessControl, ReentrancyGuard {
+    using EnumerableSet for EnumerableSet.AddressSet;
+
     bytes32 public constant POOL_CREATOR_ROLE = keccak256("POOL_CREATOR_ROLE");
 
     /// 100% in basis points (1 = 0.01%), feeBps and referralBps are both of the ticket price
     uint16 public constant FEE_DENOMINATOR = 10_000;
     uint16 public constant MAX_PROTOCOL_CUT = 5_000;
+    /// a pool can only receive a rollover while it still sells tickets for at least this long, so everyone gets the
+    /// chance to play for the money
+    uint256 public constant MIN_ROLLOVER_OPEN_TIME = 24 hours;
     /// receives the protocol fee (feeBps) of every ticket
     address public feeTreasury;
 
     IVRFCoordinatorV2Plus public immutable VRF_COORDINATOR;
-    uint256 public immutable vrfSubscriptionId;
+    /// subscription draws are requested on, also those of pools that already exist
+    uint256 public vrfSubscriptionId;
+    /// no draw is requested while the subscription holds less LINK (in juels). chainlink drops a request that stays
+    /// unfunded for 24 hours, but it counts as pending forever, and no pool can be removed from a subscription with a
+    /// pending request. 0 = not checked
+    uint96 public minVrfBalance;
+    /// most consumer slots freed along with one draw, which bounds its gas
+    uint256 public constant MAX_RELEASES_PER_CALL = 5;
+    /// pools that took a consumer slot which wasn't freed yet
+    EnumerableSet.AddressSet private _vrfConsumers;
 
     /// Pool implementation new winfalls are cloned from
     address public poolImplementation;
@@ -58,11 +78,11 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
 
     mapping(address => Winfall) private _winfalls;
 
-    /// swaps the pot's share of a ticket into the pot currency when paymentToken != currency
+    /// buys what a purchase with buyTicketsWith owes, out of the buyer's payment
     ISwapper public swapper;
-    /// route a cross currency pool's pot amount is priced along (paymentToken -> pot currency), found by the swapper
-    /// when the pool is created
-    mapping(address => bytes) public swapRoute;
+    /// prices what the pot of a pool is owed when its paymentToken differs from its currency. it's never a dex price:
+    /// those can be moved by whoever trades or provides liquidity in the pool it comes from
+    IPriceOracle public priceOracle;
 
     /// who referred each buyer: set by their first purchase with a referrer, the only one that pays a referral
     mapping(address => address) public referrerOf;
@@ -98,14 +118,19 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
         address referrer,
         uint256 referralCut
     );
+    /// emitted next to TicketsBought (whose buyer is the payer) when the tickets went to someone else
+    event TicketsBoughtFor(address indexed pool, address indexed payer, address indexed to, uint256[] ticketIds);
     event ReferrerSet(address indexed buyer, address indexed referrer);
     event ReferralClaimed(address indexed referrer, address indexed token, uint256 amount);
     event SwapperSet(address indexed swapper);
     event PaidWithSwap(address indexed pool, address indexed buyer, address indexed tokenIn, uint256 amountIn);
-    event SwapRouteSet(address indexed pool, bytes route);
+    event PriceOracleSet(address indexed oracle);
     event ComplianceSet(address indexed compliance);
     event ClaimWindowsSet(address indexed currency, IPool.ClaimWindow[] tiers);
     event DefaultClaimWindowSet(uint64 window);
+    event VrfSubscriptionCreated(uint256 indexed subId);
+    event MinVrfBalanceSet(uint96 minBalance);
+    event VrfConsumerReleased(address indexed pool, uint256 indexed subId);
     event PrizeForfeited(address indexed pool, uint256 indexed index, uint256 amount);
 
     constructor(
@@ -133,26 +158,19 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
         emit FeeTreasurySet(treasury);
     }
 
-    /// @notice swapper used for pools whose paymentToken differs from their pot currency.
-    ///         pools created before keep their stored route, refresh it with refreshSwapRoute if the new swapper
-    ///         routes differently
+    /// @notice swapper every buyTicketsWith purchase swaps through, from the next purchase on
     function setSwapper(address _swapper) external onlyRole(DEFAULT_ADMIN_ROLE) {
         require(_swapper != address(0), ZERO_ADDRESS());
         swapper = ISwapper(_swapper);
         emit SwapperSet(_swapper);
     }
 
-    /// @notice asks the swapper for the current best route of `pool` (e.g. after liquidity moved to another fee tier)
-    function refreshSwapRoute(address pool) external onlyRole(POOL_CREATOR_ROLE) {
-        Winfall storage w = _winfalls[pool];
-        require(w.pool != address(0), UNKNOWN_POOL(pool));
-        require(w.paymentToken != w.currency, NO_SWAP_NEEDED());
-        _setSwapRoute(pool, swapper.findRoute(w.paymentToken, w.currency));
-    }
-
-    function _setSwapRoute(address pool, bytes memory route) internal {
-        swapRoute[pool] = route;
-        emit SwapRouteSet(pool, route);
+    /// @notice price oracle for pools whose paymentToken differs from their pot currency, every such pool uses it
+    ///         from the next purchase on. it has to price the paymentToken and pot currency of all of them
+    function setPriceOracle(address oracle) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        require(oracle != address(0), ZERO_ADDRESS());
+        priceOracle = IPriceOracle(oracle);
+        emit PriceOracleSet(oracle);
     }
 
     /// @notice new pools use `implementation`, pools that already exist keep theirs
@@ -166,18 +184,20 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
         emit PoolImplementationSet(implementation);
     }
 
-    /// @dev vrf config is baked into an implementation, it has to point at the subscription this manager owns.
+    /// @dev the coordinator is baked into an implementation. the subscription isn't checked: requestWinners sets it
     function _checkVrfConfig(address implementation) internal view {
         require(
-            address(Pool(payable(implementation)).VRF_COORDINATOR()) == address(VRF_COORDINATOR)
-                && Pool(payable(implementation)).vrfSubscriptionId() == vrfSubscriptionId,
-            VRF_CONFIG_MISMATCH()
+            address(Pool(payable(implementation)).VRF_COORDINATOR()) == address(VRF_COORDINATOR), VRF_CONFIG_MISMATCH()
         );
     }
 
-    /// @notice clones a new pool, initializes it with this manager as owner and registers it as a vrf consumer
+    /// @notice clones a new pool and initializes it with this manager as owner
     /// @param w fees / price / shares of the winfall, w.pool is ignored and set to the new clone
-    function createPool(string calldata symbol, Winfall calldata w)
+    /// @param feeds price feeds to give the pool's tokens where the oracle has none yet, a feed that's already set is
+    ///        left alone. only for a pool whose pot is in another currency than its tickets, otherwise empty. passing
+    ///        any is admin only: whoever picks a feed decides what every ticket puts into the pot
+    /// @dev to add feeds this contract has to be the oracle's feedAdder
+    function createPool(string calldata symbol, Winfall calldata w, FeedConfig[] calldata feeds)
         external
         onlyRole(POOL_CREATOR_ROLE)
         returns (address pool)
@@ -185,26 +205,35 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
         require(w.ticketPrice > 0, INVALID_TICKET_PRICE());
         // the referral is paid out of the fee, so it can't be bigger than the fee
         require(w.feeBps <= MAX_PROTOCOL_CUT && w.referralBps <= w.feeBps, INVALID_FEES());
-        bytes memory route;
         if (w.paymentToken != w.currency) {
             // swapping only between erc20s, use wrapped tokens (wbnb, weth) for native value
             require(w.paymentToken != address(0) && w.currency != address(0), NATIVE_SWAP_UNSUPPORTED());
             require(address(swapper) != address(0), SWAPPER_NOT_SET());
-            // reverts if there's no usable route, so a pool can't be created that nobody could buy into
-            route = swapper.findRoute(w.paymentToken, w.currency);
+            require(address(priceOracle) != address(0), PRICE_ORACLE_NOT_SET());
+            _addMissingFeeds(w, feeds);
+            // reverts if either token has no live price, so a pool can't be created that nobody could buy into
+            require(priceOracle.convert(w.paymentToken, w.currency, w.ticketPrice) > 0, ZERO_POT_AMOUNT());
+        } else if (feeds.length > 0) {
+            revert UNEXPECTED_FEED(feeds[0].token); // nothing to price
         }
 
         pool = _deployPool(symbol, w);
-        VRF_COORDINATOR.addConsumer(vrfSubscriptionId, pool);
 
         _winfalls[pool] = w;
         _winfalls[pool].pool = pool;
         allPools.push(pool);
         _setPoolClaimRules(pool, w.currency);
-        if (route.length > 0) {
-            _setSwapRoute(pool, route);
-        }
         emit PoolCreated(pool, w.name, w.closeTime);
+    }
+
+    function _addMissingFeeds(Winfall calldata w, FeedConfig[] calldata feeds) internal {
+        if (feeds.length == 0) return;
+        _checkRole(DEFAULT_ADMIN_ROLE);
+        for (uint256 i = 0; i < feeds.length; i++) {
+            address token = feeds[i].token;
+            require(token == w.paymentToken || token == w.currency, UNEXPECTED_FEED(token));
+            priceOracle.addMissingFeed(token, feeds[i].aggregator, feeds[i].maxAge);
+        }
     }
 
     function _deployPool(string calldata symbol, Winfall calldata w) internal returns (address pool) {
@@ -224,21 +253,84 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
 
     // ---- pool owner actions, the manager owns every pool and forwards them by role ----
 
+    /// @notice starts the draw of a closed pool, or retries it. the pool takes one of the 100 consumer slots of the
+    ///         current vrf subscription until its winners are picked (see onPoolDrawn). reverts while the subscription
+    ///         holds less than minVrfBalance
     function requestWinners(address pool) external onlyRole(POOL_CREATOR_ROLE) returns (uint256 requestId) {
-        return _pool(pool).requestWinners();
+        IPool p = _pool(pool);
+        // a pool without tickets is settled without a vrf request
+        if (p.ticketsSold() + p.ticketsAirdropped() > 0) {
+            _releaseDrawnPools(); // before this pool's own request, which blocks releases until it's answered
+            _useVrfSubscription(pool);
+        }
+        return p.requestWinners();
+    }
+
+    /// @dev registers `pool` on the current subscription (no effect if it already is) and has it pay the draw from it
+    function _useVrfSubscription(address pool) internal {
+        uint256 subId = vrfSubscriptionId;
+        uint256 min = minVrfBalance;
+        if (min > 0) {
+            (uint96 balance,,,,) = VRF_COORDINATOR.getSubscription(subId);
+            require(balance >= min, VRF_BALANCE_TOO_LOW(balance, min));
+        }
+        if (Pool(payable(pool)).vrfSubscriptionId() != subId) {
+            Pool(payable(pool)).setVrfSubscription(subId);
+        }
+        VRF_COORDINATOR.addConsumer(subId, pool);
+        _vrfConsumers.add(pool);
+    }
+
+    /// @notice called by a pool of this manager when its winners were picked: frees its consumer slot, and those of
+    ///         pools drawn earlier that couldn't be freed then
+    function onPoolDrawn() external {
+        _pool(msg.sender);
+        _releaseDrawnPools();
+    }
+
+    /// @dev frees the slots of up to MAX_RELEASES_PER_CALL drawn pools, the latest first. chainlink refuses it while any
+    ///      request on the subscription is pending: they're left for the next draw then
+    function _releaseDrawnPools() internal {
+        uint256 subId = vrfSubscriptionId;
+        if (_vrfConsumers.length() == 0 || VRF_COORDINATOR.pendingRequestExists(subId)) return;
+        uint256 released;
+        // backwards: removing an entry moves the last one, which was already looked at, into its place
+        for (uint256 i = _vrfConsumers.length(); i > 0 && released < MAX_RELEASES_PER_CALL; i--) {
+            address pool = _vrfConsumers.at(i - 1);
+            if (Pool(payable(pool)).vrfSubscriptionId() != subId) {
+                _vrfConsumers.remove(pool); // its slot is on a replaced subscription, which doesn't matter anymore
+            } else if (IPool(pool).drawn()) {
+                try VRF_COORDINATOR.removeConsumer(subId, pool) {
+                    _vrfConsumers.remove(pool);
+                    released++;
+                    emit VrfConsumerReleased(pool, subId);
+                } catch {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// @notice pools holding a consumer slot, chainlink allows 100 per subscription
+    function vrfConsumers() external view returns (address[] memory) {
+        return _vrfConsumers.values();
     }
 
     /// @notice moves the share of the prize positions nobody won in `fromPool`, and its forfeited and renounced prizes,
     ///         straight into `toPool`'s pot. it can be called again for prizes forfeited or renounced later.
-    ///         the money can only go into another pool of this manager with the same pot currency that hasn't been
-    ///         drawn yet, never to a wallet
+    ///         the money can only go into another pool of this manager with the same pot currency that sells tickets
+    ///         for at least MIN_ROLLOVER_OPEN_TIME more, never straight to a wallet
     function rollover(address fromPool, address toPool) external onlyRole(POOL_CREATOR_ROLE) returns (uint256 amount) {
         IPool from = _pool(fromPool);
         require(
             fromPool != toPool && _winfalls[toPool].pool != address(0)
-                && _winfalls[toPool].currency == _winfalls[fromPool].currency && !IPool(toPool).drawn(),
+                && _winfalls[toPool].currency == _winfalls[fromPool].currency,
             INVALID_ROLLOVER_TARGET()
         );
+        // also rules out a pool that closed, whose seed may already be known
+        uint256 earliest = block.timestamp + MIN_ROLLOVER_OPEN_TIME;
+        uint256 closeTime = _winfalls[toPool].closeTime;
+        require(closeTime >= earliest, ROLLOVER_TARGET_CLOSES_TOO_SOON(closeTime, earliest));
         amount = from.rollover(toPool);
         rolledIn[toPool] += amount;
         emit PotRolledOver(fromPool, toPool, amount);
@@ -251,15 +343,36 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
         VRF_COORDINATOR.acceptSubscriptionOwnerTransfer(vrfSubscriptionId);
     }
 
-    /// @notice offers the vrf subscription to `newOwner` (e.g. a new manager), who then has to accept it
-    function transferVrfSubscription(address newOwner) external onlyRole(DEFAULT_ADMIN_ROLE) {
-        VRF_COORDINATOR.requestSubscriptionOwnerTransfer(vrfSubscriptionId, newOwner);
+    /// @notice replaces the vrf subscription with a new one owned by this manager, for when the current one has no
+    ///         consumer slots left and can't free any because of a request that was never answered. every draw
+    ///         requested from now on uses it, also retries and pools that already exist. it starts without LINK:
+    ///         fund it before the next draw
+    function createVrfSubscription() external onlyRole(DEFAULT_ADMIN_ROLE) returns (uint256 subId) {
+        subId = VRF_COORDINATOR.createSubscription();
+        vrfSubscriptionId = subId;
+        emit VrfSubscriptionCreated(subId);
     }
 
-    /// @notice frees the pool's slot on the vrf subscription once its draw is done
+    function setMinVrfBalance(uint96 minBalance) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        minVrfBalance = minBalance;
+        emit MinVrfBalanceSet(minBalance);
+    }
+
+    /// @notice offers vrf subscription `subId`, the current or a replaced one, to `newOwner` (e.g. a new manager, or a
+    ///         wallet that cancels it to get its LINK back), who then has to accept it
+    function transferVrfSubscription(uint256 subId, address newOwner) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        VRF_COORDINATOR.requestSubscriptionOwnerTransfer(subId, newOwner);
+    }
+
+    /// @notice frees the pool's slot on its vrf subscription by hand once its draw is done. normally not needed: slots
+    ///         are freed when winners are picked, or with a later draw. a pool drawn without any ticket
+    ///         never took one. chainlink refuses it while any pool of that subscription has a pending request
     function releaseVrfConsumer(address pool) external onlyRole(POOL_CREATOR_ROLE) {
         require(_pool(pool).drawn(), WINFALL_STILL_OPEN());
-        VRF_COORDINATOR.removeConsumer(vrfSubscriptionId, pool);
+        uint256 subId = Pool(payable(pool)).vrfSubscriptionId();
+        VRF_COORDINATOR.removeConsumer(subId, pool);
+        _vrfConsumers.remove(pool);
+        emit VrfConsumerReleased(pool, subId);
     }
 
     function setPoolBaseURI(address pool, string calldata newBaseURI) external onlyRole(POOL_CREATOR_ROLE) {
@@ -284,13 +397,13 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
     /// @notice how many more tickets of `pool` can be airdropped right now. airdropped tickets can be worth as much
     ///         as the money seeded into the pot, counted at the ticket price: every free ticket is backed by seeded
     ///         money like a bought one is by its price. ticket sales and money rolled over from another pool don't
-    ///         add any allowance. a pot in another currency than the tickets is valued at the swapper's twap
+    ///         add any allowance. a pot in another currency than the tickets is valued at the price oracle
     function airdropsLeft(address pool) public view returns (uint256) {
         Winfall storage w = _winfalls[pool];
         require(w.pool != address(0), UNKNOWN_POOL(pool));
         uint256 seeded = seededPot(pool);
         if (seeded > 0 && w.paymentToken != w.currency) {
-            seeded = swapper.quote(swapper.findRoute(w.currency, w.paymentToken), seeded);
+            seeded = priceOracle.convert(w.currency, w.paymentToken, seeded);
         }
         uint256 allowed = seeded / w.ticketPrice;
         uint256 airdropped = IPool(pool).ticketsAirdropped();
@@ -401,6 +514,24 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
     /// @param referrer who referred the buyer, address(0) for nobody. a buyer pays a referral once, on their first
     ///        purchase with a referrer. it's ignored on every purchase after that, in any pool
     function buyTickets(address pool, uint256[] calldata ticketIds, address referrer) external payable nonReentrant {
+        _buy(pool, ticketIds, referrer, msg.sender);
+    }
+
+    /// @notice same as buyTickets, but the tickets are minted to `to` instead of msg.sender (e.g. a gift). msg.sender
+    ///         still pays and is the buyer for the referral: `referrer` is recorded for msg.sender, not for `to`.
+    ///         prizes go to whoever holds a winning ticket, so `to` needs to pass compliance to claim, not msg.sender.
+    ///         a contract `to` must accept ERC721 tickets (onERC721Received)
+    function buyTicketsFor(address pool, uint256[] calldata ticketIds, address to, address referrer)
+        external
+        payable
+        nonReentrant
+    {
+        require(to != address(0), ZERO_ADDRESS());
+        _buy(pool, ticketIds, referrer, to);
+    }
+
+    /// @dev buyTickets for msg.sender paying, `to` receiving the tickets
+    function _buy(address pool, uint256[] calldata ticketIds, address referrer, address to) internal {
         Winfall storage w = _checkBuy(pool, ticketIds.length);
         // a pot in another currency has to be bought on the market, which needs the buyer's price limit
         require(w.paymentToken == w.currency, USE_BUY_TICKETS_WITH());
@@ -413,72 +544,62 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
         }
         address paidReferrer = _referrer(referrer);
         _distribute(w, pool, total, msg.sender, paidReferrer);
-        _mint(pool, ticketIds, total, w, paidReferrer);
+        _mint(pool, ticketIds, to, total, w, paidReferrer);
     }
 
-    /// @notice buys tickets paying with `tokenIn` (address(0) = native, with msg.value = maxAmountIn), swapped on the
-    ///         buyer's account into exactly what the purchase owes. whatever of maxAmountIn isn't needed is refunded.
-    ///         - pot in the pool's paymentToken: tokenIn is swapped into exactly the ticket price.
+    /// @notice buys tickets paying with `payment.tokenIn` (address(0) = native, with msg.value = maxAmountIn), swapped
+    ///         on the buyer's account, along the paths they give, into exactly what the purchase owes. whatever of
+    ///         maxAmountIn isn't needed is refunded.
+    ///         - pot in the pool's paymentToken: tokenIn is swapped into exactly the ticket price (potPath).
     ///         - pot in another currency: the pool is owed the pot currency that the pot's part of the price is worth
-    ///           at the twap, and the protocol its fee in paymentToken. the buyer's tokenIn buys exactly those two
-    ///           amounts (a part that's already in the right token isn't swapped), also when tokenIn is the
-    ///           paymentToken itself. the pot gets its full amount whatever the market does during the purchase: a
-    ///           pushed price only makes the purchase cost the buyer more, up to maxAmountIn.
-    /// @param maxAmountIn the most tokenIn the buyer is willing to spend (quote it off chain and add a margin)
-    /// @param deadline the purchase reverts after this timestamp, so a stuck transaction can't fill at a stale price
+    ///           at the price oracle, and the protocol its fee in paymentToken. the buyer's tokenIn buys exactly those
+    ///           two amounts (potPath, feePath; a part that's already in the right token isn't swapped), also when
+    ///           tokenIn is the paymentToken itself.
+    ///         no dex price goes into what the pot is owed, so the pot gets its full amount whatever happens on the
+    ///         dex: the paths and the market only change what the purchase costs the buyer, up to maxAmountIn.
+    /// @param payment what the buyer pays with, their limit and deadline, and the swap paths (see Payment)
     /// @param referrer same as in buyTickets
-    function buyTicketsWith(
-        address pool,
-        uint256[] calldata ticketIds,
-        address tokenIn,
-        uint256 maxAmountIn,
-        uint256 deadline,
-        address referrer
-    ) external payable nonReentrant {
-        require(block.timestamp <= deadline, EXPIRED());
+    function buyTicketsWith(address pool, uint256[] calldata ticketIds, Payment calldata payment, address referrer)
+        external
+        payable
+        nonReentrant
+    {
+        require(block.timestamp <= payment.deadline, EXPIRED());
         Winfall storage w = _checkBuy(pool, ticketIds.length);
         require(w.paymentToken != address(0), NATIVE_SWAP_UNSUPPORTED());
         require(address(swapper) != address(0), SWAPPER_NOT_SET());
         uint256 total = w.ticketPrice * ticketIds.length;
         address paidReferrer = _referrer(referrer);
 
-        emit PaidWithSwap(pool, msg.sender, tokenIn, _payWith(w, pool, total, tokenIn, maxAmountIn, paidReferrer));
-        _mint(pool, ticketIds, total, w, paidReferrer);
+        emit PaidWithSwap(pool, msg.sender, payment.tokenIn, _payWith(w, pool, total, payment, paidReferrer));
+        _mint(pool, ticketIds, msg.sender, total, w, paidReferrer);
     }
 
     /// @dev takes the buyer's whole limit of tokenIn, delivers what the purchase owes out of it and gives the rest
     ///      back. returns what was spent
-    function _payWith(
-        Winfall storage w,
-        address pool,
-        uint256 total,
-        address tokenIn,
-        uint256 maxAmountIn,
-        address referrer
-    ) internal returns (uint256) {
+    function _payWith(Winfall storage w, address pool, uint256 total, Payment calldata payment, address referrer)
+        internal
+        returns (uint256 spent)
+    {
+        address tokenIn = payment.tokenIn;
         if (tokenIn == address(0)) {
-            require(msg.value == maxAmountIn, WRONG_PAYMENT(maxAmountIn, msg.value));
+            require(msg.value == payment.maxAmountIn, WRONG_PAYMENT(payment.maxAmountIn, msg.value));
         } else {
             require(msg.value == 0, WRONG_PAYMENT(0, msg.value));
-            SafeERC20.safeTransferFrom(IERC20(tokenIn), msg.sender, address(this), maxAmountIn);
+            SafeERC20.safeTransferFrom(IERC20(tokenIn), msg.sender, address(this), payment.maxAmountIn);
         }
 
-        uint256 left = maxAmountIn;
-        address payToken = w.paymentToken;
-        if (payToken == w.currency) {
-            require(tokenIn != payToken, USE_BUY_TICKETS());
-            left -= _deliver(tokenIn, payToken, total, left, address(this));
+        if (w.paymentToken == w.currency) {
+            require(tokenIn != w.paymentToken, USE_BUY_TICKETS());
+            spent = _deliver(tokenIn, w.paymentToken, total, payment.maxAmountIn, payment.potPath, address(this));
             _distribute(w, pool, total, address(this), referrer);
         } else {
             uint256 fee = total * w.feeBps / FEE_DENOMINATOR;
-            // what the pot's part of the price is worth in the pot currency, at a price the buyer can't move
-            uint256 potAmount = swapper.quote(swapRoute[pool], total - fee);
-            left -= _deliver(tokenIn, w.currency, potAmount, left, pool);
-            left -= _deliver(tokenIn, payToken, fee, left, address(this));
-            soldIntoPot[pool] += potAmount;
+            spent = _deliverPotAndFee(w, pool, total - fee, fee, payment);
             _payFee(w, total, fee, referrer);
         }
 
+        uint256 left = payment.maxAmountIn - spent;
         if (left > 0) {
             if (tokenIn == address(0)) {
                 _sendEth(msg.sender, left);
@@ -486,15 +607,38 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
                 SafeERC20.safeTransfer(IERC20(tokenIn), msg.sender, left);
             }
         }
-        return maxAmountIn - left;
+    }
+
+    /// @dev pools whose pot is in another currency: buys the pot what its share of the price is worth in the pot
+    ///      currency, and this contract the fee in paymentToken, out of the buyer's payment. returns what both cost
+    function _deliverPotAndFee(Winfall storage w, address pool, uint256 potShare, uint256 fee, Payment calldata payment)
+        internal
+        returns (uint256 spent)
+    {
+        {
+            // at the oracle's price: nothing done on a dex, in this transaction or before it, can move what the pot
+            // is owed. the buyer's paths and the market only change what buying it costs them
+            uint256 potAmount = priceOracle.convert(w.paymentToken, w.currency, potShare);
+            require(potAmount > 0, ZERO_POT_AMOUNT());
+            soldIntoPot[pool] += potAmount;
+            spent = _deliver(payment.tokenIn, w.currency, potAmount, payment.maxAmountIn, payment.potPath, pool);
+        }
+        spent += _deliver(
+            payment.tokenIn, w.paymentToken, fee, payment.maxAmountIn - spent, payment.feePath, address(this)
+        );
     }
 
     /// @dev gets exactly `amountOut` of `tokenOut` to `recipient`, paid out of `budget` of `tokenIn` held by this
-    ///      contract. no swap if it's the same token. returns what it cost, unspent input comes back here
-    function _deliver(address tokenIn, address tokenOut, uint256 amountOut, uint256 budget, address recipient)
-        internal
-        returns (uint256 cost)
-    {
+    ///      contract, swapped along the buyer's `path`. no swap if it's the same token. returns what it cost, unspent
+    ///      input comes back here
+    function _deliver(
+        address tokenIn,
+        address tokenOut,
+        uint256 amountOut,
+        uint256 budget,
+        bytes calldata path,
+        address recipient
+    ) internal returns (uint256 cost) {
         if (amountOut == 0) return 0;
         if (tokenIn == tokenOut) {
             require(amountOut <= budget, MAX_AMOUNT_IN_EXCEEDED(budget, amountOut));
@@ -504,11 +648,12 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
             return amountOut;
         }
         if (tokenIn == address(0)) {
-            return
-                swapper.swapExactOut{value: budget}(address(0), tokenOut, amountOut, budget, recipient, address(this));
+            return swapper.swapExactOut{value: budget}(
+                address(0), tokenOut, amountOut, budget, path, recipient, address(this)
+            );
         }
         SafeERC20.forceApprove(IERC20(tokenIn), address(swapper), budget);
-        cost = swapper.swapExactOut(tokenIn, tokenOut, amountOut, budget, recipient, address(this));
+        cost = swapper.swapExactOut(tokenIn, tokenOut, amountOut, budget, path, recipient, address(this));
         SafeERC20.forceApprove(IERC20(tokenIn), address(swapper), 0);
     }
 
@@ -591,13 +736,20 @@ contract PoolManager is IPoolManager, AccessControl, ReentrancyGuard {
         }
     }
 
+    /// @param to who gets the tickets, msg.sender unless bought with buyTicketsFor
     /// @param referrer the referrer this purchase paid, address(0) if none
-    function _mint(address pool, uint256[] calldata ticketIds, uint256 total, Winfall storage w, address referrer)
-        internal
-    {
+    function _mint(
+        address pool,
+        uint256[] calldata ticketIds,
+        address to,
+        uint256 total,
+        Winfall storage w,
+        address referrer
+    ) internal {
         for (uint256 i = 0; i < ticketIds.length; i++) {
-            IPool(pool).safeMint(msg.sender, ticketIds[i]);
+            IPool(pool).safeMint(to, ticketIds[i]);
         }
+        if (to != msg.sender) emit TicketsBoughtFor(pool, msg.sender, to, ticketIds);
         uint256 fee = total * w.feeBps / FEE_DENOMINATOR;
         emit TicketsBought(
             pool,

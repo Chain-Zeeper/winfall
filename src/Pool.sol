@@ -11,7 +11,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {Initializable} from "@openzeppelin/contracts/proxy/utils/Initializable.sol";
 import {IVRFCoordinatorV2Plus} from "@chainlink/contracts/src/v0.8/vrf/dev/interfaces/IVRFCoordinatorV2Plus.sol";
 import {VRFV2PlusClient} from "@chainlink/contracts/src/v0.8/vrf/dev/libraries/VRFV2PlusClient.sol";
-import {IPool} from "./interface/IPool.sol";
+import {IPool, IPoolOwner} from "./interface/IPool.sol";
 import {ICompliance} from "./interface/ICompliance.sol";
 import {ClaimWindows} from "./libraries/ClaimWindows.sol";
 
@@ -25,13 +25,22 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
     uint16 public constant BPS = 10_000;
     /// a prize position misses at most 90% of the time
     uint16 public constant MAX_DIFFICULTY_BPS = 9_000;
+    /// pickWinners() draws every position in one transaction, which has to fit bnb chain's cap of 2^24 gas per
+    /// transaction. 100 positions take about 6 million
+    uint256 public constant MAX_POSITIONS = 100;
+    /// longest time a pool can sell tickets, so a wrong closeTime (e.g. in milliseconds) can't lock its pot for good
+    uint256 public constant MAX_DURATION = 365 days;
 
     // chainlink vrf v2.5, set on the implementation and shared by its clones
     IVRFCoordinatorV2Plus public immutable VRF_COORDINATOR;
     bytes32 public immutable vrfKeyHash;
-    uint256 public immutable vrfSubscriptionId;
+    /// the subscription draws are paid from unless the owner sets another one with setVrfSubscription()
+    uint256 private immutable DEFAULT_VRF_SUBSCRIPTION;
     uint32 public constant VRF_CALLBACK_GAS_LIMIT = 100_000;
     uint16 public constant VRF_REQUEST_CONFIRMATIONS = 3;
+    /// gas pickWinners() needs left to report the draw to the owner, which frees vrf consumer slots with it (about 1.2
+    /// million at most with 100 slots taken). only what's used is paid
+    uint256 public constant DRAWN_CALLBACK_GAS = 3_000_000;
     /// wait before an unanswered vrf request can be retried
     uint256 public constant VRF_RETRY_DELAY = 10 minutes;
     /// gas cap per native payout in distribute(), so a winner contract can't burn the caller's gas
@@ -49,6 +58,8 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
 
     // ---- vrf ----
 
+    /// set by the owner, 0 = DEFAULT_VRF_SUBSCRIPTION
+    uint256 private _vrfSubscription;
     /// latest request, earlier ones stay valid
     uint256 public vrfRequestId;
     uint256 public vrfRequestedAt;
@@ -97,7 +108,7 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
     {
         VRF_COORDINATOR = IVRFCoordinatorV2Plus(_vrfCoordinator);
         vrfKeyHash = _vrfKeyHash;
-        vrfSubscriptionId = _vrfSubscriptionId;
+        DEFAULT_VRF_SUBSCRIPTION = _vrfSubscriptionId;
         _disableInitializers();
     }
 
@@ -113,6 +124,7 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
         require(
             _winfall.difficultiesBps.length == 0 || _winfall.difficultiesBps.length == positions, INVALID_DIFFICULTIES()
         );
+        require(positions <= MAX_POSITIONS, TOO_MANY_POSITIONS(positions, MAX_POSITIONS));
         uint256 shares;
         for (uint256 i = 0; i < positions; i++) {
             require(_winfall.winnerShares[i] > 0, INVALID_WINNER_SHARES());
@@ -123,7 +135,10 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
         for (uint256 i = 0; i < _winfall.difficultiesBps.length; i++) {
             require(_winfall.difficultiesBps[i] <= MAX_DIFFICULTY_BPS, INVALID_DIFFICULTIES());
         }
-        require(_winfall.closeTime > block.timestamp, INVALID_CLOSE_TIME());
+        require(
+            _winfall.closeTime > block.timestamp && _winfall.closeTime <= block.timestamp + MAX_DURATION,
+            INVALID_CLOSE_TIME()
+        );
 
         winfall = _winfall;
         _poolName = name_;
@@ -185,6 +200,16 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
 
     // ---- draw ----
 
+    /// @notice the chainlink subscription the next draw request is paid from
+    function vrfSubscriptionId() public view returns (uint256) {
+        return _vrfSubscription == 0 ? DEFAULT_VRF_SUBSCRIPTION : _vrfSubscription;
+    }
+
+    /// @notice pays draw requests from `subId` from now on. requests already sent stay valid
+    function setVrfSubscription(uint256 subId) external onlyOwner {
+        _vrfSubscription = subId;
+    }
+
     /// @notice after close, asks chainlink vrf for the seed. a pool that sold no tickets needs no draw: it's marked
     ///         drawn without winners right away and returns 0
     /// @dev can be retried after VRF_RETRY_DELAY. earlier requests stay valid, so a retry can't cancel a seed that's
@@ -206,7 +231,7 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
         requestId = VRF_COORDINATOR.requestRandomWords(
             VRFV2PlusClient.RandomWordsRequest({
                 keyHash: vrfKeyHash,
-                subId: vrfSubscriptionId,
+                subId: vrfSubscriptionId(),
                 requestConfirmations: VRF_REQUEST_CONFIRMATIONS,
                 callbackGasLimit: VRF_CALLBACK_GAS_LIMIT,
                 numWords: 1,
@@ -270,6 +295,11 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
         }
 
         emit WinnersPicked(winners);
+        // lets the manager free this pool's vrf consumer slot. the draw stands whether that works or not. without the gas
+        // check, a wallet's gas estimate could settle on a limit at which the draw works but freeing the slot doesn't
+        require(gasleft() >= DRAWN_CALLBACK_GAS, NOT_ENOUGH_GAS(DRAWN_CALLBACK_GAS));
+        (bool ok,) = owner().call(abi.encodeCall(IPoolOwner.onPoolDrawn, ()));
+        ok;
         return winners;
     }
 
@@ -329,7 +359,8 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
     }
 
     /// @notice pushes up to maxWinners unclaimed prizes to the ticket holders. a failed transfer or a holder that
-    ///         isn't compliant yet is skipped, that winner can still claim()
+    ///         isn't compliant yet is skipped and not tried again here: use distributeTo() for that winner, or they
+    ///         claim() themselves
     function distribute(uint256 maxWinners) external nonReentrant returns (uint256 paid) {
         uint256 total = winners.length;
         require(total > 0, WINNERS_NOT_PICKED());
@@ -342,28 +373,43 @@ contract Pool is IPool, ERC721Enumerable, Ownable, ReentrancyGuard, Initializabl
                 continue;
             }
             handled++;
-
-            uint256 ticketId = winners[i];
-            address to = ownerOf(ticketId);
-            uint256 amount = _prizeOf(i);
-            if (!isCompliant(to)) {
-                emit PrizeAwaitingCompliance(i, ticketId, to, amount);
-                continue;
-            }
-            prizeClaimed[i] = true;
-            claimedCount += 1;
-
-            if (_tryPay(to, amount)) {
-                paid++;
-                prizePaidTo[i] = to;
-                emit PrizeClaimed(i, ticketId, to, amount);
-            } else {
-                prizeClaimed[i] = false;
-                claimedCount -= 1;
-                emit PrizeTransferFailed(i, ticketId, to, amount);
-            }
+            if (_payWinner(i)) paid++;
         }
         distributeCursor = i;
+    }
+
+    /// @notice pushes the prizes of the winners `indexes` to the ticket holders, also those distribute() already went
+    ///         past, e.g. because they passed kyc since. winners that are settled, not compliant or can't be paid are
+    ///         skipped
+    function distributeTo(uint256[] calldata indexes) external nonReentrant returns (uint256 paid) {
+        require(winners.length > 0, WINNERS_NOT_PICKED());
+        _takePotSnapshot();
+        for (uint256 k = 0; k < indexes.length; k++) {
+            if (!prizeClaimed[indexes[k]] && _payWinner(indexes[k])) paid++;
+        }
+    }
+
+    /// @dev pays winner `index`, whose prize is unclaimed, unless its holder isn't compliant or the transfer fails
+    function _payWinner(uint256 index) internal returns (bool) {
+        uint256 ticketId = winners[index];
+        address to = ownerOf(ticketId);
+        uint256 amount = _prizeOf(index);
+        if (!isCompliant(to)) {
+            emit PrizeAwaitingCompliance(index, ticketId, to, amount);
+            return false;
+        }
+        prizeClaimed[index] = true;
+        claimedCount += 1;
+
+        if (_tryPay(to, amount)) {
+            prizePaidTo[index] = to;
+            emit PrizeClaimed(index, ticketId, to, amount);
+            return true;
+        }
+        prizeClaimed[index] = false;
+        claimedCount -= 1;
+        emit PrizeTransferFailed(index, ticketId, to, amount);
+        return false;
     }
 
     /// @notice takes winner `index`'s unclaimed prize away once its claim deadline passed and its holder still isn't
