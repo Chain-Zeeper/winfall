@@ -40,7 +40,7 @@ contract AirdropTest is Test {
         w.feeBps = feeBps;
         w.closeTime = block.timestamp + 2 days;
         w.winningShares = shares;
-        return mgr.createPool("A", w);
+        return mgr.createPool("A", w, new FeedConfig[](0));
     }
 
     /// the protocol puts `amount` more into the pot of `p`
@@ -305,7 +305,7 @@ contract AirdropTest is Test {
         w.currency = address(stray);
         w.closeTime = block.timestamp + 2 days;
         w.winningShares = shares;
-        address tokenPool = mgr.createPool("T", w);
+        address tokenPool = mgr.createPool("T", w, new FeedConfig[](0));
         stray.transfer(buyer, 10e18);
         vm.startPrank(buyer);
         stray.approve(address(mgr), 10e18);

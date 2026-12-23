@@ -48,7 +48,7 @@ contract ReferralTest is Test {
         w.referralBps = 100;
         w.closeTime = block.timestamp + 2 days;
         w.winningShares = shares;
-        return mgr.createPool("R", w);
+        return mgr.createPool("R", w, new FeedConfig[](0));
     }
 
     function _ids(uint256 a) internal pure returns (uint256[] memory r) {

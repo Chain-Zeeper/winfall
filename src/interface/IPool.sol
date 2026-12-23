@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.36;
 
+/// @notice what a pool tells its owner (PoolManager)
+interface IPoolOwner {
+    /// @notice the calling pool picked its winners. a failure is ignored by the pool
+    function onPoolDrawn() external;
+}
+
 /// @notice the essentials every winfall pool implements, whatever its randomness source (chainlink vrf or other).
 ///         PoolManager clones a pool per lottery and owns it. source specific parts (vrf callback, request ids,
 ///         retries) and cosmetics (metadata uri) live on the implementation, not here.
@@ -53,10 +59,12 @@ interface IPool {
     error POOL_OPEN();
     error DRAW_ALREADY_STARTED();
     error RANDOMNESS_PENDING();
+    error NOT_ENOUGH_GAS(uint256 needed);
     error WINNERS_ALREADY_PICKED();
     error INVALID_WINNER_SHARES();
     error INVALID_DIFFICULTIES();
     error INVALID_CLOSE_TIME();
+    error TOO_MANY_POSITIONS(uint256 positions, uint256 max);
     error WINNERS_NOT_PICKED();
     error NOT_TICKET_OWNER();
     error ALREADY_CLAIMED(uint256 index);
@@ -113,6 +121,8 @@ interface IPool {
     function pickWinners() external returns (uint256[] memory);
     function claim(uint256 index) external returns (uint256 amount);
     function distribute(uint256 maxWinners) external returns (uint256 paid);
+    /// @notice pays the given winners, also those distribute() skipped before (e.g. not compliant yet)
+    function distributeTo(uint256[] calldata indexes) external returns (uint256 paid);
     /// @notice the ticket holder gives up winner `index`'s prize for good, it can be rolled over right away
     function renounce(uint256 index) external returns (uint256 amount);
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.36;
-import {Test} from "forge-std/Test.sol";
+import {FeedConfig} from "../src/interface/IPriceOracle.sol";
+import {Test, Vm} from "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import {Pool} from "../src/Pool.sol";
 import {IPool} from "../src/interface/IPool.sol";
@@ -10,7 +11,8 @@ import {
     UNKNOWN_POOL,
     WRONG_PAYMENT,
     INVALID_FEES,
-    INVALID_TICKET_PRICE
+    INVALID_TICKET_PRICE,
+    ZERO_ADDRESS
 } from "../src/PoolManager.sol";
 import {Winfall} from "../src/interface/IPoolManager.sol";
 import {MockCoordSub} from "./Manager.t.sol";
@@ -20,6 +22,9 @@ contract Tok is ERC20 {
         _mint(msg.sender, 1e30);
     }
 }
+
+/// a contract that can't take ERC721 tickets
+contract NoReceiver {}
 
 contract BuyTest is Test {
     MockCoordSub coord;
@@ -69,7 +74,7 @@ contract BuyTest is Test {
 
     function test_buyEthSplitsFees() public {
         // 5% protocol fee, of which 1% of the price goes to the referrer
-        address p = mgr.createPool("W", _w(address(0), 1 ether, 500, 100));
+        address p = mgr.createPool("W", _w(address(0), 1 ether, 500, 100), new FeedConfig[](0));
         vm.deal(buyer, 3 ether);
         vm.prank(buyer);
         mgr.buyTickets{value: 3 ether}(p, _ids(7, 777, 42), ref);
@@ -82,7 +87,7 @@ contract BuyTest is Test {
     }
 
     function test_buyTokenSplitsFees() public {
-        address p = mgr.createPool("W", _w(address(tok), 100e18, 500, 100));
+        address p = mgr.createPool("W", _w(address(tok), 100e18, 500, 100), new FeedConfig[](0));
         tok.transfer(buyer, 200e18);
         vm.startPrank(buyer);
         tok.approve(address(mgr), 200e18);
@@ -95,7 +100,7 @@ contract BuyTest is Test {
     }
 
     function test_buyRejects() public {
-        address p = mgr.createPool("W", _w(address(0), 1 ether, 0, 0));
+        address p = mgr.createPool("W", _w(address(0), 1 ether, 0, 0), new FeedConfig[](0));
         vm.deal(buyer, 10 ether);
         vm.startPrank(buyer);
         vm.expectRevert(abi.encodeWithSelector(WRONG_PAYMENT.selector, 2 ether, 1 ether));
@@ -106,7 +111,7 @@ contract BuyTest is Test {
         vm.expectRevert(POOL_CLOSED.selector);
         mgr.buyTickets{value: 1 ether}(p, _ids(1), ref);
         vm.stopPrank();
-        address t = mgr.createPool("W", _w(address(tok), 1e18, 0, 0));
+        address t = mgr.createPool("W", _w(address(tok), 1e18, 0, 0), new FeedConfig[](0));
         vm.prank(buyer);
         vm.expectRevert(abi.encodeWithSelector(WRONG_PAYMENT.selector, 0, 1));
         mgr.buyTickets{value: 1}(t, _ids(1), ref);
@@ -114,15 +119,15 @@ contract BuyTest is Test {
 
     function test_createRejectsBadFeesAndPrice() public {
         vm.expectRevert(INVALID_FEES.selector);
-        mgr.createPool("W", _w(address(0), 1 ether, 5_001, 0));
+        mgr.createPool("W", _w(address(0), 1 ether, 5_001, 0), new FeedConfig[](0));
         vm.expectRevert(INVALID_FEES.selector);
-        mgr.createPool("W", _w(address(0), 1 ether, 500, 501));
+        mgr.createPool("W", _w(address(0), 1 ether, 500, 501), new FeedConfig[](0));
         vm.expectRevert(INVALID_TICKET_PRICE.selector);
-        mgr.createPool("W", _w(address(0), 0, 0, 0));
+        mgr.createPool("W", _w(address(0), 0, 0, 0), new FeedConfig[](0));
     }
 
     function test_onlyManagerCanMint() public {
-        address p = mgr.createPool("W", _w(address(0), 1 ether, 0, 0));
+        address p = mgr.createPool("W", _w(address(0), 1 ether, 0, 0), new FeedConfig[](0));
         vm.prank(buyer);
         vm.expectRevert();
         Pool(payable(p)).safeMint(buyer, 99);
@@ -137,7 +142,7 @@ contract BuyTest is Test {
     }
 
     function test_takenTicketsRevertWholeBatchAndCanBeChecked() public {
-        address p = mgr.createPool("W", _w(address(0), 1 ether, 0, 0));
+        address p = mgr.createPool("W", _w(address(0), 1 ether, 0, 0), new FeedConfig[](0));
         vm.deal(buyer, 10 ether);
         vm.prank(buyer);
         mgr.buyTickets{value: 1 ether}(p, _ids(7), ref);
@@ -160,7 +165,7 @@ contract BuyTest is Test {
 
     /// the ticket nft is enumerable: a user's ticket ids can be read on chain
     function test_ticketsOfOwnerAreEnumerable() public {
-        address p = mgr.createPool("W", _w(address(0), 1 ether, 0, 0));
+        address p = mgr.createPool("W", _w(address(0), 1 ether, 0, 0), new FeedConfig[](0));
         Pool pool = Pool(payable(p));
         address other = address(0x0DD);
         vm.deal(buyer, 10 ether);
@@ -196,7 +201,94 @@ contract BuyTest is Test {
         assertEq(pool.tokenByIndex(1), 777);
 
         // each pool has its own tickets
-        address p2 = mgr.createPool("W2", _w(address(0), 1 ether, 0, 0));
+        address p2 = mgr.createPool("W2", _w(address(0), 1 ether, 0, 0), new FeedConfig[](0));
         assertEq(Pool(payable(p2)).ticketsOf(buyer).length, 0);
+    }
+
+    // ---- buyTicketsFor ----
+
+    event TicketsBoughtFor(address indexed pool, address indexed payer, address indexed to, uint256[] ticketIds);
+
+    function test_buyForEthMintsToRecipientPayerPays() public {
+        address p = mgr.createPool("W", _w(address(0), 1 ether, 500, 100), new FeedConfig[](0));
+        Pool pool = Pool(payable(p));
+        address friend = address(0xF12);
+        vm.deal(buyer, 2 ether);
+
+        vm.expectEmit(true, true, true, true, address(mgr));
+        emit TicketsBoughtFor(p, buyer, friend, _ids(3, 4));
+        vm.prank(buyer);
+        mgr.buyTicketsFor{value: 2 ether}(p, _ids(3, 4), friend, ref);
+
+        assertEq(pool.ownerOf(3), friend);
+        assertEq(pool.ownerOf(4), friend);
+        assertEq(pool.balanceOf(buyer), 0);
+        assertEq(pool.ticketsSold(), 2);
+        assertEq(buyer.balance, 0);
+        assertEq(friend.balance, 0);
+        // same split as buyTickets
+        assertEq(treasury.balance, 0.08 ether);
+        assertEq(mgr.referralEarnings(ref, address(0)), 0.02 ether);
+        assertEq(p.balance, 1.9 ether);
+        assertEq(mgr.soldIntoPot(p), 1.9 ether);
+        // the referral is the payer's, the recipient can still be referred on their own first purchase
+        assertEq(mgr.referrerOf(buyer), ref);
+        assertEq(mgr.referrerOf(friend), address(0));
+    }
+
+    function test_buyForTokenPullsFromPayer() public {
+        address p = mgr.createPool("W", _w(address(tok), 100e18, 1000, 0), new FeedConfig[](0));
+        address friend = address(0xF12);
+        tok.transfer(buyer, 200e18);
+        vm.prank(buyer);
+        tok.approve(address(mgr), 200e18);
+
+        vm.prank(buyer);
+        mgr.buyTicketsFor(p, _ids(1, 2), friend, address(0));
+
+        assertEq(Pool(payable(p)).ownerOf(1), friend);
+        assertEq(tok.balanceOf(buyer), 0);
+        assertEq(tok.balanceOf(p), 180e18);
+        assertEq(tok.balanceOf(treasury), 20e18);
+    }
+
+    function test_buyForSelfIsBuyTickets() public {
+        address p = mgr.createPool("W", _w(address(0), 1 ether, 0, 0), new FeedConfig[](0));
+        vm.deal(buyer, 1 ether);
+        vm.recordLogs();
+        vm.prank(buyer);
+        mgr.buyTicketsFor{value: 1 ether}(p, _ids(1), buyer, address(0));
+        assertEq(Pool(payable(p)).ownerOf(1), buyer);
+        // no TicketsBoughtFor when the tickets stay with the payer
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        for (uint256 i = 0; i < logs.length; i++) {
+            assertTrue(logs[i].topics[0] != TicketsBoughtFor.selector);
+        }
+    }
+
+    function test_buyForReverts() public {
+        address p = mgr.createPool("W", _w(address(0), 1 ether, 0, 0), new FeedConfig[](0));
+        vm.deal(buyer, 10 ether);
+        vm.startPrank(buyer);
+
+        vm.expectRevert(ZERO_ADDRESS.selector);
+        mgr.buyTicketsFor{value: 1 ether}(p, _ids(1), address(0), address(0));
+
+        vm.expectRevert(abi.encodeWithSelector(WRONG_PAYMENT.selector, 1 ether, 0.5 ether));
+        mgr.buyTicketsFor{value: 0.5 ether}(p, _ids(1), address(0xF12), address(0));
+
+        address noRecv = address(new NoReceiver());
+        vm.expectRevert(); // ERC721InvalidReceiver
+        mgr.buyTicketsFor{value: 1 ether}(p, _ids(1), noRecv, address(0));
+
+        mgr.buyTicketsFor{value: 1 ether}(p, _ids(1), address(0xF12), address(0));
+        vm.expectRevert(abi.encodeWithSelector(IPool.TICKET_TAKEN.selector, 1));
+        mgr.buyTicketsFor{value: 1 ether}(p, _ids(1), address(0xF13), address(0));
+
+        vm.warp(block.timestamp + 3 days);
+        vm.expectRevert(POOL_CLOSED.selector);
+        mgr.buyTicketsFor{value: 1 ether}(p, _ids(2), address(0xF12), address(0));
+        vm.stopPrank();
+        assertEq(buyer.balance, 9 ether); // only the one successful purchase was charged
     }
 }

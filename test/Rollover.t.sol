@@ -413,7 +413,7 @@ contract RolloverTest is Test {
 
     /// pool with one 90% hard position, one ticket sold, drawn without a winner: 1 ether rollable
     function _unwonPool() internal returns (address p) {
-        p = mgr.createPool("A", _winfall(address(0), 9_000));
+        p = mgr.createPool("A", _winfall(address(0), 9_000), new FeedConfig[](0));
         address buyer = address(0xA11CE);
         vm.deal(buyer, 1 ether);
         vm.prank(buyer);
@@ -426,7 +426,7 @@ contract RolloverTest is Test {
     function test_managerRollsUnwonPotIntoNextPool() public {
         address a = _unwonPool();
         assertEq(IPool(a).rolloverAmount(), 1 ether);
-        address b = mgr.createPool("B", _winfall(address(0), 0));
+        address b = mgr.createPool("B", _winfall(address(0), 0), new FeedConfig[](0));
 
         assertEq(mgr.rollover(a, b), 1 ether);
         assertEq(a.balance, 0);
@@ -447,10 +447,10 @@ contract RolloverTest is Test {
     function test_rolloverCanOnlyGoIntoAnotherOpenPoolOfTheSameCurrency() public {
         address a = _unwonPool();
         RollTok tok = new RollTok();
-        address tokenPool = mgr.createPool("T", _winfall(address(tok), 0));
-        address drawnPool = mgr.createPool("D", _winfall(address(0), 0));
+        address drawnPool = mgr.createPool("D", _winfall(address(0), 0), new FeedConfig[](0));
         vm.warp(IPool(drawnPool).getConfig().closeTime);
         mgr.requestWinners(drawnPool); // no tickets: drawn right away
+        address tokenPool = mgr.createPool("T", _winfall(address(tok), 0), new FeedConfig[](0));
 
         vm.expectRevert(INVALID_ROLLOVER_TARGET.selector); // a wallet
         mgr.rollover(a, address(0xBEEF));
@@ -458,13 +458,14 @@ contract RolloverTest is Test {
         mgr.rollover(a, a);
         vm.expectRevert(INVALID_ROLLOVER_TARGET.selector); // other pot currency
         mgr.rollover(a, tokenPool);
-        vm.expectRevert(INVALID_ROLLOVER_TARGET.selector); // already drawn, the money would miss its pot
+        // already drawn, the money would miss its pot
+        vm.expectPartialRevert(ROLLOVER_TARGET_CLOSES_TOO_SOON.selector);
         mgr.rollover(a, drawnPool);
 
         vm.expectRevert(POT_LOCKED.selector); // the admin can't take it
         mgr.rescuePoolFunds(a, address(0), address(this), 1 ether);
 
-        address open = mgr.createPool("B", _winfall(address(0), 0));
+        address open = mgr.createPool("B", _winfall(address(0), 0), new FeedConfig[](0));
         vm.prank(address(0xBAD));
         vm.expectRevert(); // needs the pool creator role
         mgr.rollover(a, open);
@@ -482,7 +483,7 @@ contract RolloverTest is Test {
         w.winningShares[1] = 4_000;
         w.difficultiesBps = new uint16[](2);
         w.difficultiesBps[0] = 9_000;
-        address p = mgr.createPool("A", w);
+        address p = mgr.createPool("A", w, new FeedConfig[](0));
         address alice = address(0xA11CE);
         vm.deal(alice, 1 ether);
         vm.prank(alice);
@@ -499,7 +500,7 @@ contract RolloverTest is Test {
         vm.expectRevert(POT_LOCKED.selector); // winner paid, but 0.6 ether of unwon share is still there
         mgr.rescuePoolFunds(p, address(0), address(this), 0.6 ether);
 
-        address next = mgr.createPool("B", _winfall(address(0), 0));
+        address next = mgr.createPool("B", _winfall(address(0), 0), new FeedConfig[](0));
         assertEq(mgr.rollover(p, next), 0.6 ether);
         vm.deal(p, 0.01 ether); // a late top up is all that's left to rescue
         mgr.rescuePoolFunds(p, address(0), address(0xD057), type(uint256).max);
@@ -507,12 +508,79 @@ contract RolloverTest is Test {
     }
 
     function test_vrfSlotReleasedOnlyAfterTheDraw() public {
-        address p = mgr.createPool("A", _winfall(address(0), 0));
+        address p = mgr.createPool("A", _winfall(address(0), 0), new FeedConfig[](0));
+        vm.prank(address(mgr));
+        IPool(p).safeMint(address(0xA11CE), 1);
+        vm.warp(IPool(p).getConfig().closeTime);
+        uint256 id = mgr.requestWinners(p);
+        assertTrue(coord.consumer(p));
         vm.expectRevert(WINFALL_STILL_OPEN.selector);
         mgr.releaseVrfConsumer(p);
-        vm.warp(IPool(p).getConfig().closeTime);
-        mgr.requestWinners(p);
-        mgr.releaseVrfConsumer(p);
+        coord.fulfill(p, id, 1);
+        IPool(p).pickWinners(); // frees the slot
         assertFalse(coord.consumer(p));
+    }
+
+    /// the target has to sell tickets for 24 more hours, so a creator can't roll a jackpot into a pool only they're in
+    function test_rolloverTargetStaysOpenFor24Hours() public {
+        address a = _unwonPool();
+        address next = mgr.createPool("B", _winfall(address(0), 0), new FeedConfig[](0)); // open for exactly 1 day
+        uint256 close = IPool(next).getConfig().closeTime;
+
+        vm.warp(block.timestamp + 1);
+        vm.expectRevert(
+            abi.encodeWithSelector(ROLLOVER_TARGET_CLOSES_TOO_SOON.selector, close, block.timestamp + 24 hours)
+        );
+        mgr.rollover(a, next);
+
+        vm.warp(close); // closed but not drawn: its seed may already be known
+        assertFalse(IPool(next).drawn());
+        vm.expectRevert(
+            abi.encodeWithSelector(ROLLOVER_TARGET_CLOSES_TOO_SOON.selector, close, block.timestamp + 24 hours)
+        );
+        mgr.rollover(a, next);
+
+        next = mgr.createPool("C", _winfall(address(0), 0), new FeedConfig[](0));
+        assertEq(mgr.rollover(a, next), 1 ether); // exactly 24 hours left is enough
+    }
+
+    function test_closeTimeAtMostAYearAway() public {
+        Winfall memory w = _winfall(address(0), 0);
+        w.closeTime = block.timestamp + 365 days + 1;
+        vm.expectRevert(IPool.INVALID_CLOSE_TIME.selector);
+        mgr.createPool("A", w, new FeedConfig[](0));
+        w.closeTime = block.timestamp + 365 days;
+        mgr.createPool("A", w, new FeedConfig[](0));
+    }
+
+    /// the biggest pool allowed can be drawn within bnb chain's cap of 2^24 gas per transaction
+    function test_mostPositionsFitInOneTransaction() public {
+        Winfall memory w = _winfall(address(0), 0);
+        w.difficultiesBps = new uint16[](101);
+        w.winningShares = new uint256[](101);
+        for (uint256 i; i < 101; i++) {
+            w.winningShares[i] = i == 0 ? 0 : 100;
+        }
+        vm.expectRevert(abi.encodeWithSelector(IPool.TOO_MANY_POSITIONS.selector, 101, 100));
+        mgr.createPool("A", w, new FeedConfig[](0));
+
+        w.winningShares = new uint256[](100);
+        w.difficultiesBps = new uint16[](100);
+        uint256[] memory ids = new uint256[](150);
+        for (uint256 i; i < 150; i++) {
+            ids[i] = i + 1;
+            if (i < 100) (w.winningShares[i], w.difficultiesBps[i]) = (100, 1); // a miss roll for every position
+        }
+        address p = mgr.createPool("A", w, new FeedConfig[](0));
+        vm.deal(address(0xA11CE), 150 ether);
+        vm.prank(address(0xA11CE));
+        mgr.buyTickets{value: 150 ether}(p, ids, address(0));
+        vm.warp(w.closeTime);
+        coord.fulfill(p, mgr.requestWinners(p), 5);
+        vm.cool(p);
+        uint256 gasBefore = gasleft();
+        IPool(p).pickWinners();
+        assertLt(gasBefore - gasleft(), 10_000_000); // well below 16_777_216
+        assertGe(IPool(p).winnerCount(), 99);
     }
 }
